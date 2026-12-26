@@ -30,7 +30,7 @@ env:
 
 jobs:
   inject:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
@@ -38,10 +38,6 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
-
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: 'latest-stable'
 
       - name: Download IPA
         env:
@@ -69,30 +65,24 @@ jobs:
             echo "::error::Not a valid .deb: $file_type"; exit 1
           fi
 
-      - name: Setup Theos (only needed for zxPluginsInject build)
-        uses: actions/checkout@v4
-        with:
-          repository: theos/theos
-          path: ${{ github.workspace }}/theos
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Install build tools
+      - name: Get the extension helper from the matching patched release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          brew install make dpkg ldid wget
-          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
-          python3 -m pip install --upgrade --break-system-packages \
-              git+https://github.com/asdfzxcvbn/pyzule-rw.git
-          # releases/latest/download redirect avoids api.github.com rate limit (anon 60/hr -> 403)
-          ARCH=$(uname -m); [ "$ARCH" = "x86_64" ] && SUFFIX=macos-amd64 || SUFFIX=macos-arm64
-          sudo curl -fsSL "https://github.com/asdfzxcvbn/ipapatch/releases/latest/download/ipapatch.${SUFFIX}" \
-              -o /usr/local/bin/ipapatch
-          sudo chmod +x /usr/local/bin/ipapatch
+          mkdir -p packages
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/946925578" > packages/zxPluginsInject.dylib
+          echo "4d25d77113e3968db541b7f3bc2bc6836491739f7324506e5c0449a1b9bdd1a2  packages/zxPluginsInject.dylib" | sha256sum -c -
+          echo "1172f84311bb79b959f0fe844ef3a8cb204a77bb007a018a90cff8b035ea94b4  eevee.deb" | sha256sum -c -
+          echo "1a441707b8297edcb609d0fe7883f15c07bced0d7798d267f9d1076579fd3536  spotify.ipa" | sha256sum -c -
 
-      - name: Build zxPluginsInject.dylib
+      - name: Install Linux packaging tools
         run: |
-          chmod +x Tools/build-zxpi.sh
-          Tools/build-zxpi.sh
+          python3 -m venv "$RUNNER_TEMP/packaging"
+          "$RUNNER_TEMP/packaging/bin/pip" install git+https://github.com/asdfzxcvbn/pyzule-rw.git@740d3716dcd98c20c000f12cdb88f1f0b2a533a4
+          curl -fsSL "https://github.com/asdfzxcvbn/ipapatch/releases/download/v2.1.5/ipapatch.linux-amd64" -o "$RUNNER_TEMP/packaging/bin/ipapatch"
+          echo "dcbac5f9751aec564c4d42d21fccba6891e72e70179ab22ae73c1b573b912750  $RUNNER_TEMP/packaging/bin/ipapatch" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/packaging/bin/ipapatch"
+          echo "$RUNNER_TEMP/packaging/bin" >> "$GITHUB_PATH"
 
       - name: Inject deb into IPA (cyan)
         run: |
@@ -104,8 +94,7 @@ jobs:
           BUNDLE_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSpotify.bundle' | head -1)
           FRAMEWORK_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSwiftProtobuf.framework' | head -1)
 
-          SPOT_VERSION=$(unzip -p ${{ github.workspace }}/spotify.ipa 'Payload/Spotify.app/Info.plist' \
-              | plutil -extract CFBundleShortVersionString raw - 2>/dev/null || echo "unknown")
+          SPOT_VERSION=$(python3 -c 'import zipfile,plistlib; print(plistlib.loads(zipfile.ZipFile("spotify.ipa").read("Payload/Spotify.app/Info.plist"))["CFBundleShortVersionString"])')
           OUT="Outputs/IPAS/EeveeSpotify-${SPOT_VERSION}.ipa"
 
           INJECT=("$DYLIB_SRC")
@@ -155,11 +144,6 @@ jobs:
                    --dylib packages/zxPluginsInject.dylib
           echo "PATCHED_IPA=$PATCHED_OUT" >> $GITHUB_ENV
 
-      - name: Stage alternate app icons
-        run: |
-          chmod +x Tools/alt-icons.sh
-          Tools/alt-icons.sh "$OUT_IPA"
-
       - name: Save both IPAs as a draft release
         if: inputs.upload_method == 'draft'
         env:
@@ -189,7 +173,7 @@ jobs:
           {
             echo "### 📦 filebin.net download"
           } >> "$GITHUB_STEP_SUMMARY"
-          for IPA_PATH in "$OUT_IPA" "$PATCHED_OUT"; do
+          for IPA_PATH in "$OUT_IPA" "$PATCHED_IPA"; do
             [ -n "$IPA_PATH" ] || continue
             FILENAME=$(basename "$IPA_PATH")
             curl -fsS -X POST \
