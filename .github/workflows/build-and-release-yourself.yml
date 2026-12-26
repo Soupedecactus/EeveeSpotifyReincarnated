@@ -15,10 +15,11 @@ on:
         type: string
       upload_method:
         description: "Where to upload the built IPA(s)"
-        default: "artifacts"
+        default: "draft"
         required: true
         type: choice
         options:
+          - draft
           - artifacts
           - filebin
           - both
@@ -36,24 +37,33 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          persist-credentials: false
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: 'latest-stable'
 
-      - uses: levibostian/action-hide-sensitive-inputs@v1
-
       - name: Download IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_URL: ${{ inputs.ipa_url }}
         run: |
-          wget "${{ inputs.ipa_url }}" --no-verbose -O ${{ github.workspace }}/spotify.ipa
+          prefix="https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/"
+          asset_id="${IPA_URL#"$prefix"}"
+          [[ "$IPA_URL" == "$prefix"* && "$asset_id" =~ ^[0-9]+$ ]]
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > spotify.ipa
+          unzip -tq spotify.ipa
           file_type=$(file --mime-type -b ${{ github.workspace }}/spotify.ipa)
           if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
             echo "::error::Not a valid IPA: $file_type"; exit 1
           fi
 
       - name: Download .deb
+        env:
+          TWEAK_URL: ${{ inputs.tweak_url }}
         run: |
-          wget "${{ inputs.tweak_url }}" --no-verbose -O ${{ github.workspace }}/eevee.deb
+          [[ "$TWEAK_URL" == https://github.com/SideloadLabs/EeveeSpotifyReincarnated/releases/download/*/*.deb ]]
+          curl -fsSL "$TWEAK_URL" -o eevee.deb
           file_type=$(file --mime-type -b ${{ github.workspace }}/eevee.deb)
           if [[ "$file_type" != "application/vnd.debian.binary-package" ]]; then
             echo "::error::Not a valid .deb: $file_type"; exit 1
@@ -65,6 +75,7 @@ jobs:
           repository: theos/theos
           path: ${{ github.workspace }}/theos
           submodules: recursive
+          persist-credentials: false
 
       - name: Install build tools
         run: |
@@ -149,6 +160,18 @@ jobs:
           chmod +x Tools/alt-icons.sh
           Tools/alt-icons.sh "$OUT_IPA"
 
+      - name: Save both IPAs as a draft release
+        if: inputs.upload_method == 'draft'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          unzip -tq "$OUT_IPA"
+          unzip -tq "$PATCHED_IPA"
+          gh release create "eevee-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
+            "$OUT_IPA" "$PATCHED_IPA" --draft --target "$GITHUB_SHA" \
+            --title "EeveeSpotify ? build $GITHUB_RUN_NUMBER" \
+            --notes "Standard and patched IPA packages from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
       - name: Upload IPA artifact
         if: ${{ inputs.upload_method == 'artifacts' || inputs.upload_method == 'both' }}
         uses: actions/upload-artifact@v4
@@ -156,7 +179,7 @@ jobs:
           name: EeveeSpotify-IPA
           path: |
             ${{ env.OUT_IPA }}
-            ${{ env.PATCHED_OUT }}
+            ${{ env.PATCHED_IPA }}
           if-no-files-found: error
 
       - name: Upload IPA(s) to filebin.net
